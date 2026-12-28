@@ -176,8 +176,14 @@ impl Screen {
 				self.settle_reflow();
 			}
 			self.scroll.offset = offset.min(self.history_len());
-			self.scroll.history.trim_open();
+			self.repack_scrollback();
 		}
+	}
+
+	/// Packs the scrollback pages reads left unpacked, keeping the few read
+	/// last. A whole-history read ([`Screen::capture`]) calls for it.
+	pub fn repack_scrollback(&mut self) {
+		self.scroll.history.trim_open();
 	}
 
 	/// Whether visible row `row`'s text continues on the next row (it

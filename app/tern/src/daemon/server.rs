@@ -3071,6 +3071,14 @@ impl Daemon {
 					Some(p) => Reply::Capture { id, text: p.term.screen().capture(format, what) },
 					None => Reply::Error { id, error: String::from(NO_PANE) },
 				};
+				// A scrollback capture reads, and so unpacks, every packed page.
+				if scrollback && let Some(p) = self.panes.get_mut(&pane) {
+					p.term.screen_mut().repack_scrollback();
+					// SAFETY: mi_collect has no preconditions. Without it the
+					// unpacked lines stay resident until this thread next allocates
+					// enough.
+					unsafe { libmimalloc_sys::mi_collect(true) };
+				}
 				self.send(from, &reply);
 			},
 			Request::PaneSave { id, pane } => {

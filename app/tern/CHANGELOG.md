@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- Reading a pane's whole scrollback (`tern capture --scrollback`) no longer leaves the session daemon holding it uncompressed, which could cost hundreds of megabytes per pane.
+
 ## 1.0.6
 
 ### Added
