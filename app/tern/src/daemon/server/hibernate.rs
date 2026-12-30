@@ -1251,7 +1251,16 @@ impl Daemon {
 				if record.exited_at_ms.is_some() || record.started.is_none() {
 					return None;
 				}
-				return Some(ResumeRecipe::Osc7577(Box::new(Record::from(record)), probe.saved_at_ms));
+				let recipe = ResumeRecipe::Osc7577(Box::new(Record::from(record)), probe.saved_at_ms);
+				// A wake refuses a command naming a session that is gone, so
+				// its program must not be stopped for it.
+				if let Some(Handle::Omp(file)) = &p.handles.handle
+					&& recipe.needs(file)
+					&& !Path::new(file).is_file()
+				{
+					return None;
+				}
+				return Some(recipe);
 			}
 		}
 		match p.handles.handle.as_ref()? {
@@ -2186,13 +2195,11 @@ impl Daemon {
 	fn begin_wake(&mut self, pane: u64, wake_env: WakeEnv) -> Result<(), String> {
 		let p = self.panes.get(&pane).ok_or("no such pane")?;
 		let h = p.frozen().ok_or("the pane is not asleep")?;
-		if h
-			.meta
-			.omp_session_file
-			.as_deref()
-			.is_some_and(|file| h.meta.resume_recipe.needs(file) && !Path::new(file).is_file())
+		if let Some(file) = h.meta.omp_session_file.as_deref()
+			&& h.meta.resume_recipe.needs(file)
+			&& !Path::new(file).is_file()
 		{
-			return Err("Session file was moved or deleted".into());
+			return Err(format!("Session file was moved or deleted: {file}"));
 		}
 		let (_, screen, history, archive) = ColdSnapshot::load_full(&h.snapshot_path)
 			.map_err(|error| format!("Cannot read the sleeping pane: {error}"))?;

@@ -7641,7 +7641,8 @@ fn a_sleeping_pane_whose_session_file_went_stays_asleep_and_says_why() {
 	assert!(
 		replies.iter().any(|r| matches!(
 			r,
-			Reply::Hibernated { wake_error: Some(error), .. } if error.contains("moved or deleted")
+			Reply::Hibernated { wake_error: Some(error), .. }
+				if error.contains("moved or deleted") && error.contains(session.to_str().unwrap())
 		)),
 		"{replies:?}"
 	);
@@ -7723,6 +7724,24 @@ mod hibernation {
 		daemon.scan_idle_with(daemon.defaults.hibernate.clone());
 		settle_sleep(&mut daemon, &wakeup);
 		assert!(daemon.panes[&7].is_hibernated() && !job.alive());
+	}
+
+	#[test]
+	fn a_chat_whose_resume_record_names_a_gone_session_stays_awake() {
+		if stencil_os::user::is_elevated() {
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let (_wakeup, mut daemon, _window, session) = sleepy_daemon(dir.path(), "exit 0");
+		record_job(&mut daemon, &dir.path().join("omp"));
+		let p = daemon.panes.get_mut(&7).unwrap();
+		let Some(Handle::Omp(named)) = p.handles.handle.clone() else {
+			panic!("the chat reported no session");
+		};
+		p.resume[0].argv.extend(["--restore".into(), named]);
+		assert!(daemon.can_sleep(7));
+		std::fs::remove_file(&session).unwrap();
+		assert!(!daemon.can_sleep(7), "its wake would find no session");
 	}
 
 	#[test]
@@ -8087,8 +8106,8 @@ mod hibernation {
 	}
 
 	/// A chat nothing was sent in has no session file yet, and its command
-	/// names none: typing wakes it. One whose command names a file that is
-	/// gone sleeps on.
+	/// names none: typing wakes it. One whose command names a file that goes
+	/// while it sleeps, sleeps on.
 	#[test]
 	fn a_chat_without_a_saved_session_wakes_when_typed_into() {
 		// Root resumes no records.
@@ -8120,9 +8139,14 @@ mod hibernation {
 				started: owner.started,
 				exited_at_ms: None,
 			});
-			std::fs::remove_file(&session).unwrap();
+			if !saved {
+				std::fs::remove_file(&session).unwrap();
+			}
 			daemon.begin_hibernate(7).unwrap();
 			settle_sleep(&mut daemon, &wakeup);
+			if saved {
+				std::fs::remove_file(&session).unwrap();
+			}
 			daemon.request(1, Request::Input { pane: 7, bytes: Bytes::from_static(b"hi\r") });
 			settle_sleep(&mut daemon, &wakeup);
 			assert_eq!(daemon.panes[&7].sleep.is_awake(), !saved, "saved: {saved}");
