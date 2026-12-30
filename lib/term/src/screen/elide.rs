@@ -1225,11 +1225,12 @@ impl Screen {
 		let oldest = self.scroll.pushed - self.scroll.history.len() as u64;
 		let prompt = |line: &Line| matches!(line.prompt, Prompt::Start | Prompt::Secondary);
 		let mut start = abs;
+		let mut lines = self.row_reader();
 		while start > oldest {
-			if self
-				.line_at_abs(start)
+			if lines
+				.at_abs(start)
 				.is_some_and(|line| line.prompt == Prompt::Output)
-				|| self.line_at_abs(start - 1).is_some_and(prompt)
+				|| lines.at_abs(start - 1).is_some_and(prompt)
 			{
 				break;
 			}
@@ -1239,7 +1240,7 @@ impl Screen {
 		let mut out = String::new();
 		let mut line_abs = start;
 		while line_abs < end {
-			let Some(line) = self.line_at_abs(line_abs) else {
+			let Some(line) = lines.at_abs(line_abs) else {
 				break;
 			};
 			if line_abs > abs && (prompt(line) || line.prompt == Prompt::Output) {

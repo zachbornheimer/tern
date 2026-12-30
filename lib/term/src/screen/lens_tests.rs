@@ -677,6 +677,18 @@ fn captures_and_copies_read_a_block_as_its_output() {
 	assert_eq!(block(&s).and_then(Surface::block_text).as_deref(), Some("a\nb"));
 }
 
+#[test]
+fn a_capture_keeps_the_blank_lines_around_a_blocks_output() {
+	let (mut s, _) = lensed(20, 10, 100);
+	s.feed(b"top\r\n\r\n\x1b]133;A\x07$ ls\r\n");
+	s.feed(run("ls").as_bytes());
+	s.feed(b"\r\nb\r\n\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+	let what = crate::Capture { scrollback: true, surfaces: false };
+	assert_eq!(s.capture(CaptureFormat::Text, what), "top\n\n$ ls\n\nb\n$\n");
+	let html = s.capture(CaptureFormat::Html, what);
+	assert!(html.contains("top\n\n$ ls\n\nb\n$"), "{html}");
+}
+
 /// `conpty_lensed` starts a screen behind a Windows `ConPTY` (`?9001h`).
 fn conpty_lensed(cols: u16, rows: u16, scrollback: usize) -> (Screen, Arc<TestLenses>) {
 	let (mut s, lenses) = lensed(cols, rows, scrollback);

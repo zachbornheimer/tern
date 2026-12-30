@@ -10,7 +10,7 @@
 
 use std::ops::Range;
 
-use super::Screen;
+use super::{Screen, history::RowReader};
 use crate::{
 	cell::{Cell, OutputTab, Width},
 	config::StripTrailingSpaces,
@@ -527,9 +527,10 @@ impl Screen {
 			self.scroll.pushed - self.scroll.history.len() as u64
 		};
 		let bottom = self.scroll.pushed + self.grid.len() as u64;
-		let holds_text = |abs: &u64| self.line_at_abs(*abs).is_some_and(|l| !line_is_empty(l));
+		let mut lines = self.row_reader();
+		let mut holds_text = |abs: &u64| lines.at_abs(*abs).is_some_and(|l| !line_is_empty(l));
 		let (Some(first), Some(last)) =
-			((top..bottom).find(holds_text), (top..bottom).rev().find(holds_text))
+			((top..bottom).find(&mut holds_text), (top..bottom).rev().find(&mut holds_text))
 		else {
 			self.set_selection(None);
 			return false;
@@ -655,7 +656,9 @@ impl Screen {
 		// A selection may reach into blank rows below the content, which
 		// contribute no text.
 		let mut y_limit = last;
-		while y_limit > first && !self.row_has_selected_text(selection, y_limit, &hidden) {
+		let mut lines = self.row_reader();
+		while y_limit > first && !self.row_has_selected_text(&mut lines, selection, y_limit, &hidden)
+		{
 			y_limit -= 1;
 		}
 		let mut out = Vec::new();
@@ -663,7 +666,7 @@ impl Screen {
 			if abs_in_ranges(&hidden, abs) {
 				continue;
 			}
-			let Some(line) = self.line_at_abs(abs) else {
+			let Some(line) = lines.at_abs(abs) else {
 				continue;
 			};
 			// A block occupies the whole row even when its anchor has no
@@ -732,11 +735,17 @@ impl Screen {
 
 	/// Whether any cell the selection covers on absolute line `abs` holds
 	/// text.
-	fn row_has_selected_text(&self, selection: Selection, abs: u64, hidden: &[(u64, u64)]) -> bool {
+	fn row_has_selected_text(
+		&self,
+		lines: &mut RowReader<'_>,
+		selection: Selection,
+		abs: u64,
+		hidden: &[(u64, u64)],
+	) -> bool {
 		if abs_in_ranges(hidden, abs) {
 			return false;
 		}
-		let Some(line) = self.line_at_abs(abs) else {
+		let Some(line) = lines.at_abs(abs) else {
 			return false;
 		};
 		if line

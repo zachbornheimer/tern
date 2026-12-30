@@ -15,7 +15,7 @@ use stencil_color::Rgb8;
 use super::{Screen, history::write_sgr};
 use crate::{
 	cell::{Attrs, Cell, Color, Line, Pen, Style, Underline},
-	surface::{SurfaceId, SurfaceMode},
+	surface::SurfaceMode,
 };
 
 /// How [`Screen::capture`] writes the screen.
@@ -44,47 +44,40 @@ impl Screen {
 	/// one logical line per line of output, each ending in a newline.
 	#[must_use]
 	pub fn capture(&self, format: CaptureFormat, what: Capture) -> String {
-		if format == CaptureFormat::Text && self.tsp.surfaces.is_empty() {
-			return self.capture_plain(what.scrollback);
+		let base = self.resolve(&Pen::default(), false);
+		let mut sink = Sink {
+			screen: self,
+			base: (base.fg, base.bg),
+			format,
+			out: String::new(),
+			text: String::new(),
+			cells: Vec::new(),
+			lines: 0,
+		};
+		if format == CaptureFormat::Html {
+			let _ = write!(
+				sink.out,
+				"<pre style=\"color:{};background-color:{}\">",
+				hex(base.fg),
+				hex(base.bg)
+			);
 		}
-		let raw = format == CaptureFormat::Ansi;
 		if what.surfaces
-			&& !raw
+			&& format != CaptureFormat::Ansi
 			&& let Some(surface) = self.tsp.surfaces.page()
 		{
-			let text = surface.doc.text();
-			let lines = text.lines().map(Captured::Raw).collect::<Vec<_>>();
-			return match format {
-				CaptureFormat::Text => capture_text(&lines),
-				CaptureFormat::Html => self.capture_html(&lines),
-				CaptureFormat::Ansi => unreachable!(),
-			};
-		}
-		let blocks = if raw {
-			Vec::new()
+			for line in surface.doc.text().lines() {
+				sink.text_line(line);
+			}
 		} else {
-			self.block_screens(self.capture_first(what.scrollback))
-		};
-		let lines =
-			self.capture_lines(self.capture_first(what.scrollback), &blocks, raw, what.surfaces);
-		match format {
-			CaptureFormat::Text => capture_text(&lines),
-			CaptureFormat::Html => self.capture_html(&lines),
-			CaptureFormat::Ansi => capture_ansi(&lines),
+			let mut lines = LogicalLines::new(&mut sink);
+			self.capture_rows(&mut lines, self.capture_first(what.scrollback), what.surfaces);
+			lines.close();
 		}
-	}
-
-	/// The active screen's rows as plain text, read a page of the history at a
-	/// time: references to its cells would keep every page unpacked.
-	fn capture_plain(&self, scrollback: bool) -> String {
-		let mut lines = LogicalLines::<PlainLines>::default();
-		if scrollback && !self.alt_screen() {
-			self.scroll.history.visit(|line| lines.row(line));
+		if format == CaptureFormat::Html {
+			sink.out.push_str("\n</pre>\n");
 		}
-		for line in self.grid.iter().take(self.rows) {
-			lines.row(line);
-		}
-		lines.finish().out
+		sink.out
 	}
 
 	/// The first range row a capture covers.
@@ -96,33 +89,16 @@ impl Screen {
 		}
 	}
 
-	/// Every lens block anchored from range row `first` down, its output
-	/// replayed on a screen of its own.
-	fn block_screens(&self, first: i64) -> Vec<(SurfaceId, Self)> {
-		(first..self.rows as i64)
-			.filter_map(|row| {
-				let surface = self.tsp.surfaces.get(self.line_at_range(row)?.surface?)?;
-				let raw = surface.block_raw()?;
-				Some((surface.key(), Self::block_screen(raw, surface.block_cols())))
-			})
-			.collect()
-	}
-
-	/// The logical lines a capture covers from range row `first`, their
-	/// trailing blanks trimmed, without the empty lines at the end. A block's
-	/// anchor row stands for its output: the lines of its screen in `blocks`,
-	/// or with `raw` its raw bytes.
-	fn capture_lines<'a>(
-		&'a self,
-		first: i64,
-		blocks: &'a [(SurfaceId, Self)],
-		raw: bool,
-		surfaces: bool,
-	) -> Vec<Captured<'a>> {
-		let mut lines = LogicalLines::<CellLines<'a>>::default();
+	/// Writes the rows from range row `first` down to `lines`, holding one
+	/// page of the scrollback at a time. A lens block's anchor row stands for
+	/// its output: the lines of its screen, replayed here, or for ANSI its raw
+	/// bytes.
+	fn capture_rows(&self, lines: &mut LogicalLines<'_, '_>, first: i64, surfaces: bool) {
+		let raw = lines.sink.format == CaptureFormat::Ansi;
+		let mut reader = self.row_reader();
 		let mut skip = 0usize;
 		for row in first..self.rows as i64 {
-			let Some(line) = self.line_at_range(row) else {
+			let Some(line) = reader.at_range(row) else {
 				continue;
 			};
 			if skip > 0 {
@@ -135,9 +111,9 @@ impl Screen {
 			let surface = line.surface.and_then(|key| self.tsp.surfaces.get(key));
 			if let Some(block) = surface.filter(|s| s.mode() == SurfaceMode::Block) {
 				if raw {
-					lines.insert([Captured::Raw(block.block_raw().unwrap_or_default())]);
-				} else if let Some((_, screen)) = blocks.iter().find(|(key, _)| *key == block.key()) {
-					lines.insert(screen.capture_lines(screen.capture_first(true), &[], false, false));
+					lines.insert().raw(block.block_raw().unwrap_or_default());
+				} else if let Some(output) = block.block_raw() {
+					lines.block(&Self::block_screen(output, block.block_cols()));
 				} else {
 					lines.close();
 				}
@@ -152,61 +128,15 @@ impl Screen {
 				if text.ends_with('\n') {
 					text.pop();
 				}
-				lines.insert((!text.is_empty()).then_some(Captured::Text(text)));
+				if text.is_empty() {
+					lines.close();
+				} else {
+					lines.insert().text_line(&text);
+				}
 				continue;
 			}
 			lines.row(line);
 		}
-		lines.finish().out
-	}
-
-	/// `lines` as a `<pre>` in the screen's default colors, a `<span>`
-	/// styling each run of cells that differs from them.
-	fn capture_html(&self, lines: &[Captured<'_>]) -> String {
-		let base = self.resolve(&Pen::default(), false);
-		let mut out = String::new();
-		let _ =
-			write!(out, "<pre style=\"color:{};background-color:{}\">", hex(base.fg), hex(base.bg));
-		let mut text = String::new();
-		for (index, line) in lines.iter().enumerate() {
-			if index > 0 {
-				out.push('\n');
-			}
-			let mut rest = match line {
-				Captured::Cells(cells) => cells.as_slice(),
-				Captured::Raw(raw) => {
-					escape_html(raw, &mut out);
-					continue;
-				},
-				Captured::Text(text) => {
-					escape_html(text, &mut out);
-					continue;
-				},
-			};
-			while let Some(&(line, col)) = rest.first() {
-				let style = line.cells()[col].style();
-				let len = rest
-					.iter()
-					.take_while(|(line, col)| line.cells()[*col].style() == style)
-					.count();
-				let pen = style.pen();
-				text.clear();
-				for &(line, col) in &rest[..len] {
-					line.push_text(col, &mut text);
-				}
-				let style = self.html_style(&pen, base.fg, base.bg);
-				if style.is_empty() {
-					escape_html(&text, &mut out);
-				} else {
-					let _ = write!(out, "<span style=\"{style}\">");
-					escape_html(&text, &mut out);
-					out.push_str("</span>");
-				}
-				rest = &rest[len..];
-			}
-		}
-		out.push_str("\n</pre>\n");
-		out
 	}
 
 	/// The inline CSS that draws `pen` over the default colors `fg` and
@@ -255,20 +185,130 @@ impl Screen {
 	}
 }
 
-/// One line of a capture.
-enum Captured<'a> {
-	/// A logical line's cells, each as its row and column.
-	Cells(Vec<(&'a Line, usize)>),
-	/// A lens block's raw output, as the command wrote it.
-	Raw(&'a str),
-	/// A surface document's main-region text.
-	Text(String),
+/// A capture being written: each logical line goes into `out` as it ends, so
+/// no row is held once read.
+struct Sink<'s> {
+	/// Whose palette colors HTML.
+	screen: &'s Screen,
+	/// The screen's default foreground and background.
+	base:   (Rgb8, Rgb8),
+	format: CaptureFormat,
+	out:    String,
+	/// The logical line being joined.
+	text:   String,
+	/// Each of its cells' style and end in `text`; not kept for plain text.
+	cells:  Vec<(Style, usize)>,
+	/// Lines written.
+	lines:  usize,
+}
+
+impl Sink<'_> {
+	fn start_line(&mut self) {
+		if self.format == CaptureFormat::Html && self.lines > 0 {
+			self.out.push('\n');
+		}
+		self.lines += 1;
+	}
+
+	fn end_line(&mut self) {
+		if self.format != CaptureFormat::Html {
+			self.out.push('\n');
+		}
+	}
+
+	/// Joins the first `len` cells of `line` to the logical line.
+	fn row(&mut self, line: &Line, len: usize) {
+		for col in 0..len {
+			line.push_text(col, &mut self.text);
+			if self.format != CaptureFormat::Text {
+				self
+					.cells
+					.push((line.cells()[col].style(), self.text.len()));
+			}
+		}
+	}
+
+	/// Writes the first `end` cells of the joined line; nothing at zero.
+	fn finish_line(&mut self, end: usize) {
+		if end > 0 {
+			self.start_line();
+			match self.format {
+				// A styled space keeps the line even when trim_end removes its
+				// text.
+				CaptureFormat::Text => self.out.push_str(self.text.trim_end()),
+				CaptureFormat::Html => self.html_cells(end),
+				CaptureFormat::Ansi => self.ansi_cells(end),
+			}
+			self.end_line();
+		}
+		self.text.clear();
+		self.cells.clear();
+	}
+
+	/// A `<span>` for each run of cells that differs from the default colors.
+	fn html_cells(&mut self, end: usize) {
+		let (fg, bg) = self.base;
+		let mut from = 0;
+		for run in self.cells[..end].chunk_by(|a, b| a.0 == b.0) {
+			let to = run[run.len() - 1].1;
+			let style = self.screen.html_style(&run[0].0.pen(), fg, bg);
+			if style.is_empty() {
+				escape_html(&self.text[from..to], &mut self.out);
+			} else {
+				let _ = write!(self.out, "<span style=\"{style}\">");
+				escape_html(&self.text[from..to], &mut self.out);
+				self.out.push_str("</span>");
+			}
+			from = to;
+		}
+	}
+
+	/// An SGR sequence wherever the pen changes, reset at the end of a line
+	/// that is not in the default pen.
+	fn ansi_cells(&mut self, end: usize) {
+		let mut style = Style::DEFAULT;
+		let mut from = 0;
+		for &(next, to) in &self.cells[..end] {
+			if next != style {
+				style = next;
+				write_sgr(&style.pen(), &mut self.out);
+			}
+			self.out.push_str(&self.text[from..to]);
+			from = to;
+		}
+		if style != Style::DEFAULT {
+			self.out.push_str("\x1b[m");
+		}
+	}
+
+	/// A line of a surface document's text.
+	fn text_line(&mut self, text: &str) {
+		self.start_line();
+		if self.format == CaptureFormat::Html {
+			escape_html(text, &mut self.out);
+		} else {
+			self.out.push_str(text.trim_end());
+		}
+		self.end_line();
+	}
+
+	/// A lens block's raw output as the command wrote it, for ANSI, reset
+	/// after when it holds escape sequences.
+	fn raw(&mut self, raw: &str) {
+		self.lines += 1;
+		self.out.push_str(raw);
+		if raw.contains('\x1b') {
+			self.out.push_str("\x1b[m");
+		}
+		if !raw.is_empty() && !self.out.ends_with('\n') {
+			self.out.push('\n');
+		}
+	}
 }
 
 /// Joins wrapped rows and defers empty lines until something follows them.
-#[derive(Default)]
-struct LogicalLines<L> {
-	store: L,
+struct LogicalLines<'a, 's> {
+	sink:  &'a mut Sink<'s>,
 	open:  bool,
 	/// Cells accumulated so far, including padding between wrapped rows.
 	width: usize,
@@ -277,17 +317,12 @@ struct LogicalLines<L> {
 	empty: usize,
 }
 
-/// Plain text copies each row before its page goes away. Other captures
-/// keep references to the cells until rendering.
-trait StoreLines<'a> {
-	fn row(&mut self, line: &'a Line, len: usize);
-	/// Keep the first `end` cells of the joined line, or discard it at zero.
-	fn finish_line(&mut self, end: usize);
-	fn push_empty(&mut self);
-}
+impl<'a, 's> LogicalLines<'a, 's> {
+	const fn new(sink: &'a mut Sink<'s>) -> Self {
+		Self { sink, open: false, width: 0, end: 0, empty: 0 }
+	}
 
-impl<'a, L: StoreLines<'a>> LogicalLines<L> {
-	fn row(&mut self, line: &'a Line) {
+	fn row(&mut self, line: &Line) {
 		// A row anchoring a surface holds no text.
 		if line.surface.is_none() {
 			let mut end = line.content_len();
@@ -302,7 +337,7 @@ impl<'a, L: StoreLines<'a>> LogicalLines<L> {
 			} else {
 				end
 			};
-			self.store.row(line, len);
+			self.sink.row(line, len);
 			self.width += len;
 		}
 		self.open = true;
@@ -320,7 +355,7 @@ impl<'a, L: StoreLines<'a>> LogicalLines<L> {
 		} else {
 			self.flush_empty();
 		}
-		self.store.finish_line(self.end);
+		self.sink.finish_line(self.end);
 		self.open = false;
 		self.width = 0;
 		self.end = 0;
@@ -328,81 +363,32 @@ impl<'a, L: StoreLines<'a>> LogicalLines<L> {
 
 	fn flush_empty(&mut self) {
 		for _ in 0..std::mem::take(&mut self.empty) {
-			self.store.push_empty();
+			self.sink.start_line();
+			self.sink.end_line();
 		}
 	}
 
-	fn finish(mut self) -> L {
+	/// Ends a wrap for a line written whole, after the deferred empty ones.
+	fn insert(&mut self) -> &mut Sink<'s> {
 		self.close();
-		self.store
+		self.flush_empty();
+		self.sink
 	}
-}
 
-impl<'a> LogicalLines<CellLines<'a>> {
-	/// Even an empty surface ends a wrap, but only output commits blank lines.
-	fn insert(&mut self, lines: impl IntoIterator<Item = Captured<'a>>) {
+	/// The lines of `screen`, a block's replayed output, in its anchor row's
+	/// place: they end a wrap, and the empty lines below its last are dropped.
+	fn block(&mut self, screen: &Screen) {
 		self.close();
-		for line in lines {
-			self.flush_empty();
-			self.store.out.push(line);
+		let before = self.sink.lines;
+		let mut output = LogicalLines::new(&mut *self.sink);
+		output.empty = self.empty;
+		screen.capture_rows(&mut output, screen.capture_first(true), false);
+		output.close();
+		if self.sink.lines != before {
+			self.empty = 0;
 		}
 	}
 }
-
-/// Logical lines as plain text, trailing whitespace trimmed.
-#[derive(Default)]
-struct PlainLines {
-	out:  String,
-	text: String,
-}
-
-impl<'a> StoreLines<'a> for PlainLines {
-	fn row(&mut self, line: &'a Line, len: usize) {
-		for col in 0..len {
-			line.push_text(col, &mut self.text);
-		}
-	}
-
-	fn finish_line(&mut self, end: usize) {
-		// A styled space keeps the line even when trim_end removes its text.
-		if end > 0 {
-			self.out.push_str(self.text.trim_end());
-			self.out.push('\n');
-		}
-		self.text.clear();
-	}
-
-	fn push_empty(&mut self) {
-		self.out.push('\n');
-	}
-}
-
-/// Logical lines as their cells, trailing blanks trimmed.
-#[derive(Default)]
-struct CellLines<'a> {
-	out:     Vec<Captured<'a>>,
-	current: Vec<(&'a Line, usize)>,
-}
-
-impl<'a> StoreLines<'a> for CellLines<'a> {
-	fn row(&mut self, line: &'a Line, len: usize) {
-		self.current.extend((0..len).map(|col| (line, col)));
-	}
-
-	fn finish_line(&mut self, end: usize) {
-		self.current.truncate(end);
-		if end > 0 {
-			self
-				.out
-				.push(Captured::Cells(std::mem::take(&mut self.current)));
-		}
-	}
-
-	fn push_empty(&mut self) {
-		self.out.push(Captured::Cells(Vec::new()));
-	}
-}
-
 /// Whether cell `col` of `line` shows nothing: a blank or a space in the
 /// default background, neither underlined nor inverse.
 fn plain_blank(line: &Line, col: usize) -> bool {
@@ -414,64 +400,6 @@ fn plain_blank(line: &Line, col: usize) -> bool {
 	pen.bg == Color::Default
 		&& pen.underline == Underline::None
 		&& !pen.attrs.contains(Attrs::INVERSE)
-}
-
-/// `lines` as plain text, trailing whitespace trimmed.
-fn capture_text(lines: &[Captured<'_>]) -> String {
-	let mut out = String::new();
-	let mut text = String::new();
-	for line in lines {
-		text.clear();
-		match line {
-			Captured::Cells(cells) => {
-				for &(line, col) in cells {
-					line.push_text(col, &mut text);
-				}
-			},
-			Captured::Raw(raw) => text.push_str(raw),
-			Captured::Text(value) => text.push_str(value),
-		}
-		out.push_str(text.trim_end());
-		out.push('\n');
-	}
-	out
-}
-
-/// `lines` with an SGR sequence wherever the pen changes, reset at the end
-/// of each line that is not in the default pen; a block's raw output is
-/// written as it came, reset after when it holds escape sequences.
-fn capture_ansi(lines: &[Captured<'_>]) -> String {
-	let mut out = String::new();
-	for line in lines {
-		let line = match line {
-			Captured::Text(_) => unreachable!("ANSI captures exclude surface text"),
-			Captured::Cells(cells) => cells,
-			Captured::Raw(raw) => {
-				out.push_str(raw);
-				if raw.contains('\x1b') {
-					out.push_str("\x1b[m");
-				}
-				if !raw.is_empty() && !out.ends_with('\n') {
-					out.push('\n');
-				}
-				continue;
-			},
-		};
-		let mut style = Style::DEFAULT;
-		for &(row, col) in line {
-			let cell = row.cells()[col];
-			if cell.style() != style {
-				style = cell.style();
-				write_sgr(&style.pen(), &mut out);
-			}
-			row.push_text(col, &mut out);
-		}
-		if style != Style::DEFAULT {
-			out.push_str("\x1b[m");
-		}
-		out.push('\n');
-	}
-	out
 }
 
 /// `color` as a CSS hex color.

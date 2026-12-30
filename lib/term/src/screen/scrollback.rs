@@ -9,7 +9,8 @@
 //! ([`Scrollback::trim_open`] packs the others again); changing one unpacks
 //! it for good until it is sealed again. Passes over every line (finding,
 //! marking, renumbering hyperlinks) take a page at a time
-//! ([`Scrollback::visit`], [`Scrollback::for_each_mut`]), so they never hold
+//! ([`Scrollback::visit`], [`Scrollback::reader`],
+//! [`Scrollback::for_each_mut`]), so they never hold
 //! the scrollback unpacked, and moving every line elsewhere (a resize
 //! rewrapping them, a restore prepending to them) drains a page at a time
 //! ([`Scrollback::into_lines`]); [`Scrollback::clear`] gives all of its
@@ -556,6 +557,38 @@ fn touch(open: &mut VecDeque<u64>, name: u64) {
 /// The page named `name` (see [`Scrollback::base`]), if still kept.
 fn page_mut(pages: &mut VecDeque<Page>, base: u64, name: u64) -> Option<&mut Page> {
 	pages.get_mut(usize::try_from(name.checked_sub(base)?).ok()?)
+}
+
+/// Reads lines by index without keeping pages unpacked: a cold page not
+/// unpacked already is decoded into the reader, which holds the one it read
+/// last.
+pub(crate) struct PageReader<'a> {
+	scrollback: &'a Scrollback,
+	decoded:    Option<(usize, Vec<Line>)>,
+}
+
+impl PageReader<'_> {
+	/// Line `index` (0 is the oldest).
+	pub(crate) fn get(&mut self, index: usize) -> Option<&Line> {
+		let scrollback = self.scrollback;
+		let cold = scrollback.cold();
+		if index >= cold {
+			return scrollback.hot.get(index - cold);
+		}
+		let at = index + scrollback.skip;
+		let (number, page) = (at / PAGE, &scrollback.pages[at / PAGE]);
+		if let Some(lines) = page.lines.get() {
+			return Some(&lines[at % PAGE]);
+		}
+		if self
+			.decoded
+			.as_ref()
+			.is_none_or(|&(held, _)| held != number)
+		{
+			self.decoded = Some((number, page.unpack()));
+		}
+		self.decoded.as_ref().map(|(_, lines)| &lines[at % PAGE])
+	}
 }
 
 /// Scrollback lines, oldest first (see the module docs).
@@ -1475,6 +1508,11 @@ impl Scrollback {
 			};
 		}
 		apply(self.hot.make_contiguous());
+	}
+
+	/// A [`PageReader`] over these lines.
+	pub(crate) const fn reader(&self) -> PageReader<'_> {
+		PageReader { scrollback: self, decoded: None }
 	}
 
 	/// Visits every line, oldest first, without keeping pages unpacked: a

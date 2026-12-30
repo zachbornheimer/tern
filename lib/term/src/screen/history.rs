@@ -19,6 +19,7 @@ use stencil_thread::Wake;
 
 use super::{
 	Screen,
+	scrollback::PageReader,
 	selection::{Point, Selection, SelectionMode},
 };
 use crate::cell::{Attrs, Color, Line, Pen, Prompt, Style, Underline, Width};
@@ -238,6 +239,11 @@ impl Screen {
 		} else {
 			self.grid.get(usize::try_from(row).ok()?)
 		}
+	}
+
+	/// A [`RowReader`] over the screen's lines.
+	pub(super) const fn row_reader(&self) -> RowReader<'_> {
+		RowReader { screen: self, history: self.scroll.history.reader() }
 	}
 
 	/// The absolute line number of the range row `row`.
@@ -579,13 +585,14 @@ impl Screen {
 			let mut remaining = u64::from(delta.unsigned_abs());
 			// Starts at the top row of the view.
 			let mut y = -(self.scroll.offset as i64);
+			let mut lines = self.row_reader();
 			loop {
 				y += step;
 				if y >= self.rows as i64 || -y > self.scroll.history.len() as i64 {
 					return false;
 				}
-				if self
-					.line_at_range(y)
+				if lines
+					.at_range(y)
 					.is_some_and(|line| line.prompt == Prompt::Start)
 				{
 					remaining -= 1;
@@ -698,32 +705,31 @@ impl Screen {
 			return false;
 		};
 		let mut scratch = super::marks::LineScratch::default();
-		if backwards {
+		let mut lines = self.row_reader();
+		let mut marked = |row: i64| {
+			lines
+				.at_range(row)
+				.is_some_and(|line| marker.matches_group_with(line, group, &mut scratch))
+		};
+		let found = if backwards {
 			// Rows count downwards into the scrollback (`-1` is the newest
 			// history line), so the nearest mark above the viewport comes
 			// first: iterate from the row above it to the oldest one kept.
 			let top = -(self.scroll.offset as i64);
-			for row in (-(self.history_len() as i64)..top).rev() {
-				if self
-					.line_at_range(row)
-					.is_some_and(|line| marker.matches_group_with(line, group, &mut scratch))
-				{
-					self.set_offset((-row) as usize);
-					return true;
-				}
-			}
+			(-(self.history_len() as i64)..top)
+				.rev()
+				.find(|&row| marked(row))
+				.map(|row| (-row) as usize)
 		} else {
-			for offset in (0..self.scroll.offset).rev() {
-				if self
-					.line_at_range(-(offset as i64))
-					.is_some_and(|line| marker.matches_group_with(line, group, &mut scratch))
-				{
-					self.set_offset(offset);
-					return true;
-				}
-			}
-		}
-		false
+			(0..self.scroll.offset)
+				.rev()
+				.find(|&offset| marked(-(offset as i64)))
+		};
+		let Some(offset) = found else {
+			return false;
+		};
+		self.set_offset(offset);
+		true
 	}
 
 	/// The range rows holding the command output nearest `init_y` (a range
@@ -743,8 +749,9 @@ impl Screen {
 		let upward_limit = -(self.scroll.history.len() as i64);
 		let downward_limit = self.rows as i64 - 1;
 		let screen_limit = -(self.scroll.offset as i64) + downward_limit;
+		let mut lines = self.row_reader();
 		if direction == 0 {
-			if let Some(line) = self.line_at_range(y1) {
+			if let Some(line) = lines.at_range(y1) {
 				if line.prompt == Prompt::Start {
 					found_prompt = true;
 					direction = 1;
@@ -760,7 +767,7 @@ impl Screen {
 		}
 		if direction <= 0 {
 			while y1 >= upward_limit {
-				let Some(line) = self.line_at_range(y1) else {
+				let Some(line) = lines.at_range(y1) else {
 					break;
 				};
 				if line.prompt == Prompt::Start {
@@ -791,7 +798,7 @@ impl Screen {
 				if on_screen_only && !found_output && y2 > screen_limit {
 					break;
 				}
-				let Some(line) = self.line_at_range(y2) else {
+				let Some(line) = lines.at_range(y2) else {
 					break;
 				};
 				if line.prompt == Prompt::Start {
@@ -804,7 +811,7 @@ impl Screen {
 						found_prompt = true;
 					} else if !found_output {
 						// Skip the rows a wrapped prompt continues on.
-						while y2 < downward_limit && self.range_row_continued(y2) {
+						while y2 < downward_limit && lines.continued(y2) {
 							y2 += 1;
 						}
 					} else if !found_next_prompt {
@@ -847,37 +854,32 @@ impl Screen {
 
 	/// The last output above the cursor that has any text.
 	fn find_last_non_empty_output(&self) -> Option<OutputOffset> {
-		let mut y = self.cursor.row as i64;
-		loop {
-			let line = self.line_at_range(y);
-			let at_output_start = line.is_none_or(|line| line.prompt == Prompt::Output);
-			if at_output_start {
-				// With no line at all the search ran off the top: the output
-				// starts at the oldest line kept.
-				let start = if line.is_some() { y } else { y + 1 };
-				let mut y2 = start;
-				let mut num_lines = 0;
-				let mut found_content = false;
-				while let Some(line) = self.line_at_range(y2) {
-					if line.prompt == Prompt::Start {
-						break;
-					}
-					if !found_content {
-						found_content = line.cells().iter().any(|cell| !cell.is_blank());
-					}
-					num_lines += 1;
-					y2 += 1;
-				}
-				if found_content && num_lines > 0 {
-					return Some(OutputOffset { start, num_lines });
-				}
-				line?;
-			}
-			if y <= -(self.scroll.history.len() as i64) {
-				return None;
-			}
-			y -= 1;
+		let text = |line: &Line| line.cells().iter().any(|cell| !cell.is_blank());
+		let cursor = self.cursor.row as i64;
+		// The rows from `y` down to the next prompt, counted as `y` climbs so
+		// that the scrollback is crossed once: first those under the cursor.
+		let (mut num_lines, mut found_content) = (0, false);
+		for line in (cursor + 1..)
+			.map_while(|y| self.line_at_range(y))
+			.take_while(|line| line.prompt != Prompt::Start)
+		{
+			num_lines += 1;
+			found_content = found_content || text(line);
 		}
+		let mut lines = self.row_reader();
+		for y in (-(self.scroll.history.len() as i64)..=cursor).rev() {
+			let line = lines.at_range(y)?;
+			if line.prompt == Prompt::Start {
+				(num_lines, found_content) = (0, false);
+				continue;
+			}
+			num_lines += 1;
+			found_content = found_content || text(line);
+			if line.prompt == Prompt::Output && found_content {
+				return Some(OutputOffset { start: y, num_lines });
+			}
+		}
+		None
 	}
 
 	/// The text of an output range.
@@ -900,17 +902,52 @@ impl Screen {
 		}
 		Some(rows.concat())
 	}
+}
+
+/// [`Screen::line_at_abs`] and [`Screen::line_at_range`] for passes that may
+/// cross the whole scrollback: those keep every page they read unpacked, this
+/// holds the one it read last.
+pub(super) struct RowReader<'a> {
+	screen:  &'a Screen,
+	history: PageReader<'a>,
+}
+
+impl RowReader<'_> {
+	/// [`Screen::line_at_abs`].
+	pub(super) fn at_abs(&mut self, abs: u64) -> Option<&Line> {
+		let screen = self.screen;
+		let history = screen.scroll.history.len();
+		let first = screen.scroll.pushed - history as u64;
+		let index = usize::try_from(abs.checked_sub(first)?).ok()?;
+		if index < history {
+			self.history.get(index)
+		} else {
+			screen.grid.get(index - history)
+		}
+	}
+
+	/// [`Screen::line_at_range`].
+	pub(super) fn at_range(&mut self, row: i64) -> Option<&Line> {
+		if row < 0 {
+			let index = self
+				.screen
+				.scroll
+				.history
+				.len()
+				.checked_sub(row.unsigned_abs() as usize)?;
+			self.history.get(index)
+		} else {
+			self.screen.grid.get(usize::try_from(row).ok()?)
+		}
+	}
 
 	/// Whether the row at range `row` continues on the next one.
-	fn range_row_continued(&self, row: i64) -> bool {
-		if row >= 0 {
-			if row == 0 {
-				return false;
-			}
-			self.line_at_range(row - 1).is_some_and(|line| line.wrapped)
-		} else {
-			self.line_at_range(row).is_some_and(|line| line.wrapped)
+	fn continued(&mut self, row: i64) -> bool {
+		if row == 0 {
+			return false;
 		}
+		let at = if row > 0 { row - 1 } else { row };
+		self.at_range(at).is_some_and(|line| line.wrapped)
 	}
 }
 
