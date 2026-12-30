@@ -26,6 +26,8 @@ versions (`src/changelog.rs`).
 
 #### omp & agent chats
 
+- A chat whose session file is gone no longer goes to sleep where it could not wake, and the wake error names the missing file.
+
 - Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
 
 ## 1.0.7
