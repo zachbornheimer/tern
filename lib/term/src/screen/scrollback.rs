@@ -1448,6 +1448,12 @@ impl Scrollback {
 		);
 	}
 
+	/// Applies `f`, which says whether it changed the line, to the lines that
+	/// may have a prompt bar, leaving cold pages packed.
+	pub(crate) fn change_bars(&mut self, f: impl FnMut(&mut Line) -> bool) {
+		self.change(|known| !known.bars.is_empty(), f);
+	}
+
 	/// [`Scrollback::for_each_mut`] over the hot tail and the cold pages
 	/// unpacked already, whose landmarks are unknown or that `touches` picks
 	/// by their landmarks.

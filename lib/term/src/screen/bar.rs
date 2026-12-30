@@ -583,15 +583,18 @@ impl Screen {
 	/// current one, after `edit` changed its inputs (and its row's state).
 	fn redraw_tern_bars(&mut self, edit: impl Fn(&mut Inputs, &mut BarState)) {
 		let redraw = |slot: &mut Option<RowBar>| {
-			if let Some(row) = slot
-				&& let Some(inputs) = row.bar.inputs()
-			{
-				let mut edited = Inputs::clone(inputs);
-				edit(&mut edited, &mut row.state);
-				if edited != **inputs {
-					row.bar = Arc::new(PromptBar::tern(Arc::new(edited)));
-				}
+			let Some(row) = slot else { return false };
+			let Some(inputs) = row.bar.inputs() else {
+				return false;
+			};
+			let mut edited = Inputs::clone(inputs);
+			let state = row.state;
+			edit(&mut edited, &mut row.state);
+			let inputs_changed = edited != **inputs;
+			if inputs_changed {
+				row.bar = Arc::new(PromptBar::tern(Arc::new(edited)));
 			}
+			inputs_changed || row.state != state
 		};
 		for line in self
 			.grid
@@ -600,16 +603,15 @@ impl Screen {
 		{
 			redraw(&mut line.bar);
 		}
-		let oldest = self.scroll.pushed - self.scroll.history.len() as u64;
-		for (abs, bar) in &mut self.shell.bar_index {
+		self
+			.scroll
+			.history
+			.change_bars(|line| redraw(&mut line.bar));
+		for (_, bar) in &mut self.shell.bar_index {
 			let mut slot = Some(bar.clone());
-			redraw(&mut slot);
-			if let Some(redrawn) = slot {
-				if let Ok(index) = usize::try_from(*abs - oldest)
-					&& let Some(line) = self.scroll.history.get_mut(index)
-				{
-					line.bar = Some(redrawn.clone());
-				}
+			if redraw(&mut slot)
+				&& let Some(redrawn) = slot
+			{
 				*bar = redrawn;
 			}
 		}
@@ -1359,6 +1361,31 @@ mod tests {
 		values.core.vcs =
 			Some(crate::prompt_bar::model::Vcs { branch: branch.into(), ..Default::default() });
 		Arc::new(values)
+	}
+
+	#[test]
+	fn a_theme_change_redraws_history_bars_and_leaves_their_pages_packed() {
+		let mut source = lean(40, 4);
+		for _ in 0..2400 {
+			source
+				.feed(format!("{}{}ls\r\n{C}out\r\n", cwd("/home/u/a"), prompt(&state(0))).as_bytes());
+		}
+		let mut screen = Screen::restore(&source.save(), Config::default()).expect("screen");
+		screen
+			.restore_history(&source.save_history())
+			.expect("history");
+		let before = screen.history_bytes();
+		let mut theme = *screen.palette().theme();
+		theme.background = stencil_color::Rgb8::new(250, 250, 250);
+		theme.foreground = stencil_color::Rgb8::new(10, 10, 10);
+		screen.set_theme(theme);
+		source.set_theme(theme);
+		let after = screen.history_bytes();
+		assert!(after < before + before / 4, "history grew from {before} to {after} bytes");
+		for s in [&mut screen, &mut source] {
+			s.scroll_to_prompt(-300);
+		}
+		assert_eq!(screen.prompt_bars(), source.prompt_bars());
 	}
 
 	/// A screen in lean style.
