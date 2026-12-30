@@ -1368,7 +1368,7 @@ mod tests {
 		let mut source = lean(40, 4);
 		for _ in 0..2400 {
 			source
-				.feed(format!("{}{}ls\r\n{C}out\r\n", cwd("/home/u/a"), prompt(&state(0))).as_bytes());
+				.feed(format!("{}{}ls\r\n{C}out\r\n", cwd("/src/a"), prompt(&state(0))).as_bytes());
 		}
 		let mut screen = Screen::restore(&source.save(), Config::default()).expect("screen");
 		screen
