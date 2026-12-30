@@ -1367,8 +1367,7 @@ mod tests {
 	fn a_theme_change_redraws_history_bars_and_leaves_their_pages_packed() {
 		let mut source = lean(40, 4);
 		for _ in 0..2400 {
-			source
-				.feed(format!("{}{}ls\r\n{C}out\r\n", cwd("/src/a"), prompt(&state(0))).as_bytes());
+			source.feed(format!("{}{}ls\r\n{C}out\r\n", cwd("/src/a"), prompt(&state(0))).as_bytes());
 		}
 		let mut screen = Screen::restore(&source.save(), Config::default()).expect("screen");
 		screen
