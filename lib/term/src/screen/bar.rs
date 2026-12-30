@@ -1385,10 +1385,14 @@ mod tests {
 			s.scroll_to_prompt(-300);
 		}
 		assert_eq!(screen.prompt_bars(), source.prompt_bars());
-		// Each history line carries its own bar.
-		for row in -2000..0 {
-			assert_eq!(screen.prompt_bar_at_range(row), source.prompt_bar_at_range(row), "row {row}");
+		// Each history line carries its own bar: the one the index holds, not the
+		// one it had before the change.
+		let mut checked = 0;
+		for (row, bar) in screen.history_bars() {
+			assert_eq!(screen.prompt_bar_at_range(row).as_ref(), Some(bar), "row {row}");
+			checked += 1;
 		}
+		assert!(checked > 500, "only {checked} history bars");
 	}
 
 	/// A screen in lean style.
