@@ -35,6 +35,9 @@ fn varied(config: Config) -> Screen {
 	source.feed(b"\x1b_tsp;o;{\"id\":\"s1\",\"mode\":\"inline\"}\x1b\\");
 	source.feed(b"\x1b_tsp;f;{\"sf\":\"s1\",\"s\":1,\"ops\":[[\"add\",\"main\",\"s1\",null,{\"id\":\"main\",\"k\":\"text\",\"p\":{\"text\":\"on a surface\"}}]]}\x1b\\");
 	for i in 0..200 {
+		if i % 20 == 0 {
+			source.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ c\r\n\x1b]133;C\x07");
+		}
 		source.feed(
 			format!("\x1b[31mrow {i}\x1b[m \r\n\x1b[44mwraps past 界\x1b[m end\r\n\r\n").as_bytes(),
 		);
@@ -46,7 +49,7 @@ fn varied(config: Config) -> Screen {
 fn whole_history_reads_leave_cold_pages_packed() {
 	let whole = Capture { scrollback: true, surfaces: true };
 	type Read = (&'static str, Box<dyn Fn(&mut Screen) -> String>);
-	let reads: [Read; 8] = [
+	let reads: [Read; 11] = [
 		("text", Box::new(move |s| s.capture(CaptureFormat::Text, whole))),
 		("html", Box::new(move |s| s.capture(CaptureFormat::Html, whole))),
 		("ansi", Box::new(move |s| s.capture(CaptureFormat::Ansi, whole))),
@@ -60,6 +63,15 @@ fn whole_history_reads_leave_cold_pages_packed() {
 		),
 		("previous prompt", Box::new(|s| s.scroll_to_prompt(-1).to_string())),
 		("last output", Box::new(|s| format!("{:?}", s.command_output(CommandOutput::LastNonEmpty)))),
+		("command text", Box::new(|s| format!("{:?}", s.command_text(-5)))),
+		("last command output", Box::new(|s| format!("{:?}", s.last_command_output()))),
+		(
+			"select output",
+			Box::new(|s| {
+				assert!(s.select_command_output_range(-5));
+				s.selection_text().expect("a selection")
+			}),
+		),
 		(
 			"previous mark",
 			Box::new(|s| {
@@ -69,8 +81,9 @@ fn whole_history_reads_leave_cold_pages_packed() {
 		),
 	];
 	let mut unpacked = Vec::new();
-	for surfaces in [false, true] {
-		let config = Config { surfaces, ..Config::default() };
+	// The short scrollback has dropped lines off its oldest page.
+	for (surfaces, scrollback_lines) in [(false, 10_000), (true, 10_000), (false, 700)] {
+		let config = Config { surfaces, scrollback_lines, ..Config::default() };
 		let mut source = varied(config.clone());
 		for (name, read) in &reads {
 			let mut screen = packed(&source, config.clone());
@@ -82,6 +95,68 @@ fn whole_history_reads_leave_cold_pages_packed() {
 		}
 	}
 	assert_eq!(unpacked, [], "reads that left pages unpacked");
+}
+
+#[test]
+fn command_reads_past_a_trimmed_front_page_leave_cold_pages_packed() {
+	let config = Config { scrollback_lines: 500, ..Config::default() };
+	let mut source = Screen::with_config(8, 3, config.clone());
+	for i in 0..400 {
+		source.feed(
+			format!("\x1b]133;A\x07$ c\r\n\x1b]133;C\x07out {i}\r\nmore\r\n\x1b]133;D;0\x07")
+				.as_bytes(),
+		);
+	}
+	// One output long enough to span pages, then an empty one.
+	source.feed(b"\x1b]133;A\x07$ c\r\n\x1b]133;C\x07");
+	for i in 0..300 {
+		source.feed(format!("long {i}\r\n").as_bytes());
+	}
+	source
+		.feed(b"\x1b]133;D;0\x07\x1b]133;A\x07$ c\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ ");
+	type Read = (&'static str, fn(&mut Screen) -> String);
+	let reads: [Read; 3] = [
+		("last output", |s| format!("{:?}", s.last_command_output())),
+		("output selection", |s| s.select_command_output_range(-100).to_string()),
+		("command text", |s| format!("{:?}", s.command_text(-303))),
+	];
+	let mut unpacked = Vec::new();
+	for (name, read) in reads {
+		let mut screen = packed(&source, config.clone());
+		// A command is read where it is drawn, its prompt's page open.
+		assert!(screen.command_at(-303).is_some());
+		let before = screen.history_bytes();
+		assert_eq!(read(&mut screen), read(&mut source), "{name}");
+		if screen.history_bytes() != before {
+			unpacked.push(name);
+		}
+	}
+	assert_eq!(unpacked, [] as [&str; 0], "reads that left pages unpacked");
+}
+
+#[test]
+fn selecting_in_a_long_wrapped_line_leaves_cold_pages_packed() {
+	let mut source = Screen::new(8, 3);
+	source.feed("abcdefgh".repeat(1200).as_bytes());
+	source.feed(b"\r\n\r\n\r\n\r\n");
+	type Select = (&'static str, fn(&mut Screen));
+	let selects: [Select; 2] =
+		[("word", |s| s.select_word_range((-600, 3))), ("line", |s| s.select_line_range(-600))];
+	let mut unpacked = Vec::new();
+	for (name, select) in selects {
+		let mut screen = packed(&source, Config::default());
+		// Hovering the clicked row unpacks its own page first.
+		let _ = screen.url_at_range(-600, 3);
+		let before = screen.history_bytes();
+		select(&mut screen);
+		if screen.history_bytes() != before {
+			unpacked.push(name);
+		}
+		select(&mut source);
+		assert!(screen.has_selection(), "{name}");
+		assert_eq!(screen.selection_text(), source.selection_text(), "{name}");
+	}
+	assert_eq!(unpacked, [] as [&str; 0], "selections that left pages unpacked");
 }
 
 #[test]

@@ -389,6 +389,7 @@ impl<'a, 's> LogicalLines<'a, 's> {
 		}
 	}
 }
+
 /// Whether cell `col` of `line` shows nothing: a blank or a space in the
 /// default background, neither underlined nor inverse.
 fn plain_blank(line: &Line, col: usize) -> bool {

@@ -805,9 +805,16 @@ impl Screen {
 		}
 		let start = self.abs_of_range(output);
 		let limit = self.output_limit();
-		let end = (output + 1..limit)
-			.find(|&row| self.starts_prompt(row))
-			.unwrap_or(limit);
+		let end = {
+			let mut lines = self.row_reader();
+			(output + 1..limit)
+				.find(|&row| {
+					lines
+						.at_range(row)
+						.is_some_and(|line| line.prompt == Prompt::Start)
+				})
+				.unwrap_or(limit)
+		};
 		let lo = start + FOLD_HEAD as u64;
 		let anchors = &self.tsp.anchors;
 		let surface = anchors

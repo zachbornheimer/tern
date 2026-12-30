@@ -536,7 +536,7 @@ impl Screen {
 			return false;
 		};
 		let start = Point { line: first, col: 0 };
-		let end = Point { line: last, col: self.trimmed_range(last).1 };
+		let end = Point { line: last, col: Self::trimmed_range(&mut lines, last).1 };
 		self.set_selection(Some(Selection {
 			start,
 			end,
@@ -605,6 +605,20 @@ impl Screen {
 	#[must_use]
 	pub const fn has_selection(&self) -> bool {
 		self.selection.range().is_some()
+	}
+
+	/// Whether [`selection_text`](Self::selection_text) holds any text, without
+	/// building it when a selected row does.
+	#[must_use]
+	pub fn has_selected_text(&self) -> bool {
+		let Some(selection) = self.selection.range() else {
+			return false;
+		};
+		let hidden = self.covered_block_ranges();
+		let (first, last) = selection.extent();
+		let mut lines = self.row_reader();
+		(first..=last).any(|abs| self.row_has_selected_text(&mut lines, selection, abs, &hidden))
+			|| self.selection_text().is_some_and(|text| !text.is_empty())
 	}
 
 	/// The selected text: wrapped rows join without a newline, other rows end
@@ -824,28 +838,27 @@ impl Screen {
 	/// The first and last cell of the logical line containing absolute line
 	/// `line`, blanks trimmed from the first and last row.
 	fn line_extent(&self, line: u64, other: u64) -> (Point, Point) {
+		let mut lines = self.row_reader();
 		let mut first = line;
-		while first > 0 && self.line_at_abs(first - 1).is_some_and(|l| l.wrapped) {
+		while first > 0 && lines.at_abs(first - 1).is_some_and(|l| l.wrapped) {
 			first -= 1;
 		}
 		let mut last = other.max(line);
-		while self.line_at_abs(last).is_some_and(|l| l.wrapped)
-			&& self.line_at_abs(last + 1).is_some()
-		{
+		while lines.at_abs(last).is_some_and(|l| l.wrapped) && lines.at_abs(last + 1).is_some() {
 			last += 1;
 		}
 		if first > last {
 			last = first;
 		}
-		let (start_col, _) = self.trimmed_range(first);
-		let (_, end_col) = self.trimmed_range(last);
+		let (start_col, _) = Self::trimmed_range(&mut lines, first);
+		let (_, end_col) = Self::trimmed_range(&mut lines, last);
 		(Point { line: first, col: start_col }, Point { line: last, col: end_col })
 	}
 
 	/// The first and last cell of absolute line `line` that hold text, as
 	/// columns.
-	fn trimmed_range(&self, line: u64) -> (usize, usize) {
-		let Some(line) = self.line_at_abs(line) else {
+	fn trimmed_range(lines: &mut RowReader<'_>, line: u64) -> (usize, usize) {
+		let Some(line) = lines.at_abs(line) else {
 			return (0, 0);
 		};
 		let mut x_limit = line.cells().len();
@@ -883,22 +896,23 @@ impl Screen {
 		{
 			return Some(url);
 		}
-		if !self.extends_word(to.line, to.col, false) {
+		let mut lines = self.row_reader();
+		if !self.extends_word(&mut lines, to.line, to.col, false) {
 			return None;
 		}
 		let mut start = from.min(to);
-		while start.col > 0 || self.can_cross_up(start.line) {
-			let Some(prev) = self.prev_point(start) else {
+		while start.col > 0 || Self::can_cross_up(&mut lines, start.line) {
+			let Some(prev) = Self::prev_point(&mut lines, start) else {
 				break;
 			};
-			if !self.extends_word(prev.line, prev.col, false) {
+			if !self.extends_word(&mut lines, prev.line, prev.col, false) {
 				break;
 			}
 			start = prev;
 		}
 		let mut end = to;
-		while let Some(next) = self.next_point(end) {
-			if !self.extends_word(next.line, next.col, true) {
+		while let Some(next) = Self::next_point(&mut lines, end) {
+			if !self.extends_word(&mut lines, next.line, next.col, true) {
 				break;
 			}
 			end = next;
@@ -908,14 +922,14 @@ impl Screen {
 
 	/// Whether the word can continue on the row above `line` (the row is
 	/// wrapped).
-	fn can_cross_up(&self, line: u64) -> bool {
-		line > 0 && self.line_at_abs(line - 1).is_some_and(|l| l.wrapped)
+	fn can_cross_up(lines: &mut RowReader<'_>, line: u64) -> bool {
+		line > 0 && lines.at_abs(line - 1).is_some_and(|l| l.wrapped)
 	}
 
 	/// Whether the cell at (`line`, `col`) may be part of a word. `forward` uses
 	/// `select_by_word_characters_forward` when configured, as kitty does.
-	fn extends_word(&self, line: u64, col: usize, forward: bool) -> bool {
-		let Some(line) = self.line_at_abs(line) else {
+	fn extends_word(&self, lines: &mut RowReader<'_>, line: u64, col: usize, forward: bool) -> bool {
+		let Some(line) = lines.at_abs(line) else {
 			return false;
 		};
 		let Some(cell) = Self::owner_cell(line.cells(), col) else {
@@ -961,13 +975,13 @@ impl Screen {
 	}
 
 	/// The cell before `p` in reading order, crossing only wrapped breaks.
-	fn prev_point(&self, p: Point) -> Option<Point> {
+	fn prev_point(lines: &mut RowReader<'_>, p: Point) -> Option<Point> {
 		if p.col > 0 {
 			let mut col = p.col - 1;
 			// The second column of a wide character is not a character of its
 			// own.
-			if self
-				.line_at_abs(p.line)?
+			if lines
+				.at_abs(p.line)?
 				.cells()
 				.get(col)
 				.is_some_and(|c| c.width() == Width::Spacer)
@@ -978,15 +992,15 @@ impl Screen {
 			return Some(Point { col, ..p });
 		}
 		let line = p.line.checked_sub(1)?;
-		let prev = self.line_at_abs(line)?;
+		let prev = lines.at_abs(line)?;
 		prev
 			.wrapped
 			.then(|| Point { line, col: prev.cells().len().saturating_sub(1) })
 	}
 
 	/// The cell after `p` in reading order, crossing only wrapped breaks.
-	fn next_point(&self, p: Point) -> Option<Point> {
-		let line = self.line_at_abs(p.line)?;
+	fn next_point(lines: &mut RowReader<'_>, p: Point) -> Option<Point> {
+		let line = lines.at_abs(p.line)?;
 		let step = if line
 			.cells()
 			.get(p.col)
@@ -1003,7 +1017,7 @@ impl Screen {
 		if p.col + step < line.cells().len() {
 			return Some(Point { col: p.col + step, ..p });
 		}
-		(line.wrapped && self.line_at_abs(p.line + 1).is_some())
+		(line.wrapped && lines.at_abs(p.line + 1).is_some())
 			.then_some(Point { line: p.line + 1, col: 0 })
 	}
 }

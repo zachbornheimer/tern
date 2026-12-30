@@ -239,6 +239,8 @@ pub const SOURCE_RANGES_MAX: usize = 256;
 /// terminal's cells or lies in none of its surfaces.
 fn selection_source(app: &Tern, pane: &Pane, chars: usize) -> Option<Value> {
 	let term = pane.term.as_ref().or(pane.ended.as_ref())?;
+	let (surface, parts) = app.stage.surfaces(pane.id)?.selection(&app.ui, term)?;
+	// Last: it reads the whole cell selection.
 	if term
 		.screen()
 		.selection_text()
@@ -246,7 +248,6 @@ fn selection_source(app: &Tern, pane: &Pane, chars: usize) -> Option<Value> {
 	{
 		return None;
 	}
-	let (surface, parts) = app.stage.surfaces(pane.id)?.selection(&app.ui, term)?;
 	let more = parts.len().saturating_sub(SOURCE_RANGES_MAX);
 	let ranges: Vec<Value> = parts
 		.into_iter()

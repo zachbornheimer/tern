@@ -437,11 +437,14 @@ pub fn secondary(ev: &Event) -> bool {
 
 /// Context menu payload for a secondary press at grid range `at`.
 fn grid_menu(screen: &stencil_term::Screen, at: (i64, u16)) -> Pressed {
-	let selected = screen.selection_text().is_some_and(|t| !t.is_empty());
+	let text = screen.selection_text();
+	let selected = text.as_ref().is_some_and(|t| !t.is_empty());
 	Pressed::Menu {
 		selected,
 		link: screen.url_at_range(at.0, at.1),
-		selection_url: screen.selection_url(),
+		selection_url: text
+			.filter(|_| !screen.is_rectangle_selection())
+			.and_then(|text| screen.url_of(&text)),
 	}
 }
 
