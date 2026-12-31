@@ -1,0 +1,48 @@
+name: fork
+
+# This branch (`fork`) holds only fork config: this caller, the carried topic
+# branches (.fork/branches) and recorded conflict resolutions (.fork/rr-cache).
+# `main` mirrors upstream and only ever fast-forwards; every topic branch is
+# cut from it, so each one is also a clean upstream pull request. Manage it with `fork`.
+on:
+  push:
+    branches: [fork]
+  schedule:
+    - cron: "17 6,18 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even when the latest release already ships this merge
+        type: boolean
+        default: false
+      base:
+        description: Exact replay-proven upstream base (full SHA)
+        type: string
+        required: false
+
+concurrency:
+  group: fork-release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    uses: zysys/github-workflows/.github/workflows/fork.yml@34f146c8e660c43b520178f2a46891590bf1ab4b # 34f146c8e660c43b520178f2a46891590bf1ab4b
+    permissions:
+      contents: write
+      attestations: read
+    secrets: inherit
+    with:
+      scripts_ref: 34f146c8e660c43b520178f2a46891590bf1ab4b
+      mirror: main
+      binary: tern
+      check: 'cargo check --locked -p stencil-term'
+      build: 'CARGO_INCREMENTAL=0 cargo build --locked -p tern --bin tern --no-default-features --features tern/luau-jit,tern/devtools --profile ci'
+      artifact: target/ci/tern
+      smoke: '"$BIN" --version'
+      targets: >-
+        [{"target":"darwin-arm64","os":"macos-latest"}]
+      force: ${{ inputs.force || false }}
+      base: ${{ inputs.base || '' }}

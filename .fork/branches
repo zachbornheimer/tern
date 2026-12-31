@@ -1,0 +1,2 @@
+# Topic branches carried in every build, merged in this order onto the quarantine-eligible upstream base.
+# Each is cut from that eligible upstream commit, so each is also a clean upstream pull request.
