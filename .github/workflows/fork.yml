@@ -29,13 +29,13 @@ permissions:
 
 jobs:
   release:
-    uses: zysys/github-workflows/.github/workflows/fork.yml@34f146c8e660c43b520178f2a46891590bf1ab4b # 34f146c8e660c43b520178f2a46891590bf1ab4b
+    uses: zysys/github-workflows/.github/workflows/fork.yml@b76d463cc78823c3ab660b502383691f76f806eb # b76d463cc78823c3ab660b502383691f76f806eb
     permissions:
       contents: write
       attestations: read
     secrets: inherit
     with:
-      scripts_ref: 34f146c8e660c43b520178f2a46891590bf1ab4b
+      scripts_ref: b76d463cc78823c3ab660b502383691f76f806eb
       mirror: main
       binary: tern
       check: 'cargo check --locked -p stencil-term'
