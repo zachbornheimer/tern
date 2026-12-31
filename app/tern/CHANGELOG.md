@@ -24,6 +24,7 @@ versions (`src/changelog.rs`).
 
 ### Fixed
 
+- The window no longer stalls while Tern summarizes the frames of a profile
 #### omp & agent chats
 
 - Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters

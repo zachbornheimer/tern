@@ -55,6 +55,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::json;
+#[cfg(native)]
+use stencil_thread::PriorityMutex;
 use stencil_ui::{FlushTimes, PaintCounts, gfx::FrameTimings};
 use web_time::Instant;
 
@@ -565,7 +567,7 @@ impl Window {
 /// The frames every window drew while the recording profile (its number)
 /// recorded.
 #[cfg(native)]
-static PROFILED: parking_lot::Mutex<Option<(u64, Window)>> = parking_lot::Mutex::new(None);
+static PROFILED: PriorityMutex<Option<(u64, Window)>> = PriorityMutex::new(None);
 
 /// Adds `frame` and its `gpu` times to profile `profile`'s counter tracks
 /// and frames ([`PROFILED`]).
@@ -591,20 +593,23 @@ fn profiled(profile: u64, frame: Frame, gpu: &[f64]) {
 	}
 }
 
-/// The summary of the frames every window drew while the recording profile
+/// The summary of the frames every window drew while profile `profile`
 /// recorded: what a report of the profile says of them.
 ///
 /// The `perf` summary's shape: phase p50/p95/max, GPU times, gaps, dropped
-/// frames, the worst frames. `None` while no profile records or no frame was
-/// drawn in it.
+/// frames, the worst frames. `None` when no frame was drawn in it. Takes the
+/// frames, so it is for the profile's end.
 #[cfg(native)]
-pub fn profiled_frames() -> Option<serde_json::Value> {
-	let profile = stencil_trace::profile::number()?;
-	PROFILED
-		.lock()
-		.as_ref()
-		.filter(|(number, _)| *number == profile)
-		.map(|(_, window)| window.summary())
+pub fn profiled_frames(profile: u64) -> Option<serde_json::Value> {
+	summarize_profiled(profile, Window::summary)
+}
+
+/// Takes profile `profile`'s frames and runs `summarize` over them unlocked:
+/// the UI thread takes [`PROFILED`] every frame and must not wait on a summary.
+#[cfg(native)]
+fn summarize_profiled<T>(profile: u64, summarize: impl FnOnce(&Window) -> T) -> Option<T> {
+	let taken = PROFILED.lock().take_if(|(number, _)| *number == profile);
+	taken.map(|(_, window)| summarize(&window))
 }
 
 /// Frame-time collector.
@@ -971,6 +976,16 @@ impl Perf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	#[cfg(native)]
+	fn summarizing_a_profile_does_not_hold_the_lock_each_frame_takes() {
+		*PROFILED.lock() = Some((7, Window::default()));
+		// Another profile's end leaves these frames where they are.
+		assert_eq!(summarize_profiled(6, |_| ()), None);
+		let lock_free = summarize_profiled(7, |_| PROFILED.try_lock().is_some());
+		assert_eq!(lock_free, Some(true));
+	}
 
 	#[test]
 	fn budgets_follow_the_screen_each_frame_was_drawn_on() {

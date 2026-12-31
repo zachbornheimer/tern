@@ -352,7 +352,9 @@ fn finish(app: &mut Tern) {
 	fade_notice(app);
 	let mut facts = facts(app);
 	// Before the profile stops: the summary goes into it too.
-	if let Some(frames) = stencil_window::perf::profiled_frames() {
+	if let Some(frames) =
+		stencil_trace::profile::number().and_then(stencil_window::perf::profiled_frames)
+	{
 		tracing::info!(%frames, "frames drawn while profiling");
 		facts.extend(frame_facts(&frames));
 	}

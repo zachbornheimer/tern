@@ -138,6 +138,8 @@ fn window(store: &mut Option<store::Store>) {
 		tracing::debug!(%error, "background profile window skipped");
 		return;
 	}
+	// A trace can take the window over: name this one to take only its frames.
+	let number = profile::number();
 	let started = Instant::now();
 	let at = SystemTime::now();
 	loop {
@@ -147,7 +149,7 @@ fn window(store: &mut Option<store::Store>) {
 		}
 		std::thread::park_timeout(left.min(TICK));
 	}
-	let frames = stencil_window::perf::profiled_frames();
+	let frames = number.and_then(stencil_window::perf::profiled_frames);
 	let Some(summarizing) = profile::stop_summary() else {
 		tracing::debug!("a trace took the background profile window over");
 		return;
