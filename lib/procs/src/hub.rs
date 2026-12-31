@@ -13,14 +13,18 @@ use std::{
 	time::Duration,
 };
 
-use parking_lot::Mutex;
-use stencil_thread::Wake;
+use stencil_thread::{PriorityMutex, Wake};
 
 use crate::{Monitor, Snapshot};
 
 /// The shared sampler and its leases.
+///
+/// The daemon drops process sessions, and so their leases, on background-class
+/// threads while its loop and a window's UI thread take new ones. The lock
+/// lends its holder a waiter's priority, or a busy machine leaves the holder
+/// off-core and every waiter stuck behind it.
 #[derive(Clone, Default)]
-pub struct Hub(Arc<Mutex<State>>);
+pub struct Hub(Arc<PriorityMutex<State>>);
 
 #[derive(Default)]
 struct State {
@@ -161,7 +165,7 @@ fn steer(hub: &Hub, s: &mut State) -> io::Result<()> {
 }
 
 /// A sample landed: every lease hears it (woken outside the lock).
-fn fan_out(hub: &Weak<Mutex<State>>) {
+fn fan_out(hub: &Weak<PriorityMutex<State>>) {
 	let Some(hub) = hub.upgrade() else {
 		return;
 	};
@@ -178,6 +182,78 @@ mod tests {
 	use stencil_thread::Wake;
 
 	use super::Hub;
+
+	/// The priority the scheduler runs the calling thread at, boosts included.
+	#[cfg(target_os = "macos")]
+	fn scheduled_priority() -> i32 {
+		/// `proc_pidinfo`'s flavor for one thread, by its thread id.
+		const PROC_PIDTHREADID64INFO: i32 = 15;
+		let mut id = 0;
+		let size = size_of::<libc::proc_threadinfo>() as i32;
+		// SAFETY: thread 0 is the caller and `id` is a live `u64`; `info` is a
+		// zeroable C struct the kernel fills with at most `size` bytes.
+		unsafe {
+			assert_eq!(libc::pthread_threadid_np(0, &raw mut id), 0);
+			let mut info: libc::proc_threadinfo = std::mem::zeroed();
+			let filled = libc::proc_pidinfo(
+				libc::getpid(),
+				PROC_PIDTHREADID64INFO,
+				id,
+				(&raw mut info).cast(),
+				size,
+			);
+			assert_eq!(filled, size);
+			info.pth_curpri
+		}
+	}
+
+	/// The daemon retires process sessions on background-class threads, so one
+	/// can hold the hub while the daemon's loop waits in [`Hub::lease`]. On a
+	/// busy machine that holder only runs if the waiter lends it its priority.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_waiter_lends_its_priority_to_a_background_holder() {
+		use std::time::Instant;
+
+		use stencil_thread::{Builder, Qos};
+
+		let hub = Hub::default();
+		// Channels only: `join` on the holder would lend it this thread's
+		// priority and hide whether the lock does.
+		let (held, on_held) = flume::bounded(1);
+		let (waiting, on_waiting) = flume::bounded(1);
+		let (seen, on_seen) = flume::bounded(1);
+		let holder = {
+			let hub = hub.clone();
+			Builder::new("procs-test-holder", Qos::Background)
+				.spawn(move || {
+					let _guard = hub.0.lock();
+					let alone = scheduled_priority();
+					held.send(()).unwrap();
+					let waiter: i32 = on_waiting.recv().unwrap();
+					let deadline = Instant::now() + Duration::from_secs(10);
+					let mut now = alone;
+					while now < waiter && Instant::now() < deadline {
+						std::thread::sleep(Duration::from_millis(1));
+						now = scheduled_priority();
+					}
+					seen.send((alone, waiter, now)).unwrap();
+				})
+				.unwrap()
+		};
+		on_held.recv().unwrap();
+		let waiter = Builder::new("procs-test-waiter", Qos::Interactive)
+			.spawn(move || {
+				waiting.send(scheduled_priority()).unwrap();
+				drop(hub.lease(Wake::Noop));
+			})
+			.unwrap();
+		let (alone, wanted, held_at) = on_seen.recv().unwrap();
+		holder.join().unwrap();
+		waiter.join().unwrap();
+		assert!(alone < wanted, "the holder ({alone}) does not start below the waiter ({wanted})");
+		assert!(held_at >= wanted, "the holder ran at {held_at}, below its waiter's {wanted}");
+	}
 
 	#[test]
 	fn one_sampler_follows_the_fastest_lease_in_sight_and_stops_with_the_last() {

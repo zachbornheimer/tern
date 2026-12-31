@@ -13,6 +13,10 @@ versions (`src/changelog.rs`).
 
 ## Unreleased
 
+### Fixed
+
+- On a busy Mac, closing a Processes block or process meter could leave Tern's session daemon stuck, so typing went nowhere
+
 ## 1.0.6
 
 ### Added
