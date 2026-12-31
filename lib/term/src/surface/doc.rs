@@ -1729,6 +1729,7 @@ impl Document {
 		let mut chat_changed = false;
 		let mut model_dirty = false;
 		let mut card_dirty = false;
+		let mut added = false;
 		let mut media_touched = false;
 		for (key, value) in entries {
 			if kind == Kind::Image
@@ -1757,7 +1758,8 @@ impl Document {
 				chat_changed = chat_changed || part::ChatProps::changed(&key, old.as_ref(), &value);
 				old
 			} else {
-				let old = node.props.insert(key.clone(), value);
+				let old = node.props.insert(key.clone(), fitted(value));
+				added |= old.is_none();
 				let inserted = node.props.get(&key).expect("just inserted");
 				chat_changed = chat_changed || part::ChatProps::changed(&key, old.as_ref(), inserted);
 				old
@@ -1779,6 +1781,10 @@ impl Document {
 					_ => {},
 				}
 			}
+		}
+		if added {
+			// Inserting grew the map past what it holds.
+			node.props = std::mem::take(&mut node.props).into_iter().collect();
 		}
 		if media_touched {
 			named.media.push(Arc::clone(&id));
@@ -1820,13 +1826,11 @@ impl Document {
 		match mode.and_then(Value::as_str) {
 			Some("append") => match node.props.get_mut("text") {
 				Some(Value::String(current)) => current.push_str(text),
-				_ => {
-					node.props.insert("text".into(), Value::String(text.into()));
-				},
+				_ => insert_text(&mut node.props, text.into()),
 			},
 			Some("replace") => {
 				let s = owned_replace.unwrap_or_else(|| text.to_owned());
-				node.props.insert("text".into(), Value::String(s));
+				insert_text(&mut node.props, s);
 			},
 			_ => {
 				return Err(format!("unknown text mode {mode}", mode = js_str(mode)));
@@ -1892,7 +1896,7 @@ impl Document {
 				next.push_str(&insert);
 				next.push_str(&current[end..]);
 				let before_counts = node.own_counts();
-				node.props.insert("text".into(), Value::String(next));
+				insert_text(&mut node.props, next);
 				node.flags |= FLAG_TEXT;
 				node.arrived = now;
 				let after_counts = node.own_counts();
@@ -2960,6 +2964,7 @@ fn card_nodes(
 			.collect(),
 		_ => Map::new(),
 	};
+	let props = fitted_map(props);
 	let nested = props
 		.iter()
 		.filter(|(_, v)| v.get("age").is_some_and(Value::is_number))
@@ -3059,6 +3064,37 @@ const fn set_bit(flags: &mut u8, bit: u8, on: bool) {
 	}
 }
 
+/// Puts `text` in `props`, keeping the map at its own size ([`fitted_map`]).
+fn insert_text(props: &mut Map<String, Value>, text: String) {
+	if props.insert("text".into(), Value::String(text)).is_none() {
+		*props = std::mem::take(props).into_iter().collect();
+	}
+}
+
+/// `map` rebuilt at its own size, along with everything in it. A parser grows
+/// objects and arrays by doubling, and a node keeps its props for as long as
+/// its document lives.
+fn fitted_map(map: Map<String, Value>) -> Map<String, Value> {
+	map.into_iter()
+		.map(|(key, value)| (key, fitted(value)))
+		.collect()
+}
+
+/// `value` with every object and array in it at its own size ([`fitted_map`]).
+fn fitted(value: Value) -> Value {
+	match value {
+		Value::Object(map) => Value::Object(fitted_map(map)),
+		Value::Array(mut items) => {
+			for item in &mut items {
+				*item = fitted(item.take());
+			}
+			items.shrink_to_fit();
+			Value::Array(items)
+		},
+		other => other,
+	}
+}
+
 /// Moves a wire node's `"p"` object out of `object`, stripping `null` entries
 /// in place without cloning keys or values.
 fn take_wire_props(object: &mut Map<String, Value>) -> Map<String, Value> {
@@ -3097,6 +3133,7 @@ fn push_built_node(
 	now: u64,
 	sink: &mut BuildSink,
 ) -> usize {
+	let props = fitted_map(props);
 	let chat = part::ChatProps::from_props(&props);
 	let mut flags = 0u8;
 	let mut nested = Vec::new();

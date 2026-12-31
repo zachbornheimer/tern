@@ -26,6 +26,7 @@ versions (`src/changelog.rs`).
 
 #### omp & agent chats
 
+- Long chats keep less memory
 - Opening, expanding, scrolling and moving the pointer over a long Bash command, such as an inline script, no longer stutters
 
 ## 1.0.7
