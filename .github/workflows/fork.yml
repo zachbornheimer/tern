@@ -39,7 +39,7 @@ jobs:
       mirror: main
       binary: tern
       check: 'cargo check --locked -p stencil-term'
-      build: 'CARGO_INCREMENTAL=0 cargo build --locked -p tern --bin tern --no-default-features --features tern/luau-jit,tern/devtools --profile ci'
+      build: 'CARGO_INCREMENTAL=0 CARGO_PROFILE_CI_LTO=off CARGO_PROFILE_CI_DEBUG=0 cargo build --locked -p tern --bin tern --no-default-features --features tern/luau-jit,tern/devtools --profile ci'
       artifact: target/ci/tern
       smoke: '"$BIN" --version'
       targets: >-
