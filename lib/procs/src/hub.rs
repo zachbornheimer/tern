@@ -119,10 +119,10 @@ impl Lease {
 
 impl Drop for Lease {
 	fn drop(&mut self) {
-		let retired = {
+		let (removed, retired) = {
 			let mut s = self.hub.0.lock();
-			s.leases.remove(&self.id);
-			if s.leases.is_empty() {
+			let removed = s.leases.remove(&self.id);
+			let retired = if s.leases.is_empty() {
 				s.told = None;
 				s.monitor.take()
 			} else {
@@ -130,9 +130,13 @@ impl Drop for Lease {
 					tracing::warn!(%error, "process sampler");
 				}
 				None
-			}
+			};
+			(removed, retired)
 		};
-		// Outside the lock: a sample in flight may be waking the leases.
+		// Outside the lock. Dropping a wake runs its owner's destructors and
+		// touches memory that may be swapped out, on a thread that may be
+		// background-class; and a sample in flight may be waking the leases.
+		drop(removed);
 		if let Some(monitor) = retired {
 			monitor.cancel();
 		}
@@ -253,6 +257,36 @@ mod tests {
 		waiter.join().unwrap();
 		assert!(alone < wanted, "the holder ({alone}) does not start below the waiter ({wanted})");
 		assert!(held_at >= wanted, "the holder ran at {held_at}, below its waiter's {wanted}");
+	}
+
+	#[test]
+	fn dropping_a_lease_drops_its_wake_outside_the_hub_lock() {
+		use std::sync::{
+			Arc,
+			atomic::{AtomicBool, Ordering},
+		};
+
+		/// Records, as it is dropped, whether the hub could be locked.
+		struct Probe {
+			hub:  Hub,
+			free: Arc<AtomicBool>,
+		}
+		impl Drop for Probe {
+			fn drop(&mut self) {
+				self
+					.free
+					.store(self.hub.0.try_lock().is_some(), Ordering::Relaxed);
+			}
+		}
+
+		let hub = Hub::default();
+		let free = Arc::new(AtomicBool::new(false));
+		let probe = Probe { hub: hub.clone(), free: Arc::clone(&free) };
+		let lease = hub.lease(Wake::new(move || {
+			let _ = &probe;
+		}));
+		drop(lease);
+		assert!(free.load(Ordering::Relaxed), "the wake was dropped while the hub was locked");
 	}
 
 	#[test]

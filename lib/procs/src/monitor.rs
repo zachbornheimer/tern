@@ -118,13 +118,16 @@ fn publish(shared: &Shared, wake: &Wake, snapshot: Arc<Snapshot>) -> bool {
 	// Retirement and publication have an order. Never call an arbitrary wake
 	// under the control lock; the wake schedules work, it doesn't carry a
 	// sample.
-	{
+	let previous = {
 		let control = shared.control.lock();
 		if control.stop {
 			return false;
 		}
-		*shared.latest.lock() = Some(snapshot);
-	}
+		shared.latest.lock().replace(snapshot)
+	};
+	// Freed after both locks: a hub lock holder can be waiting on either, and
+	// freeing a whole process table may fault in swapped-out pages.
+	drop(previous);
 	wake.wake();
 	true
 }
